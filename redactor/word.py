@@ -52,6 +52,11 @@ class Picture:
     image: Image.Image
 
 
+@dataclass(frozen=True)
+class PageBreak:
+    pass
+
+
 @dataclass(eq=False)
 class Table:
     rows: list
@@ -157,6 +162,9 @@ class WordReader:
         prop = paragraph.find(f"{tag('pPr')}/{tag('pStyle')}")
         style = prop.get(tag("val"), "") if prop is not None else ""
         bold = style.lower().startswith(("title", "heading", "заголовок"))
+        break_before = paragraph.find(f"{tag('pPr')}/{tag('pageBreakBefore')}")
+        if break_before is not None and break_before.get(tag("val"), "1") not in ("0", "false", "off"):
+            result.append(PageBreak())
         if not bold:
             visible_runs = [run.find(f"{tag('rPr')}/{tag('b')}") for run in paragraph.findall(tag("r"))
                             if run.find(tag("t")) is not None]
@@ -177,6 +185,9 @@ class WordReader:
                 text.append(node.text or "")
             elif node.tag == tag("tab"):
                 text.append("    ")
+            elif node.tag == tag("br") and node.get(tag("type")) == "page":
+                flush()
+                result.append(PageBreak())
             elif node.tag in (tag("br"), tag("cr")):
                 text.append("\n")
             elif node.tag == tag("noBreakHyphen"):
@@ -316,6 +327,8 @@ def lines(paragraph, x, width):
 
 
 def groups(block, x, width):
+    if isinstance(block, PageBreak):
+        return
     if isinstance(block, Paragraph):
         for line in lines(block, x, width):
             yield [line], line.height
@@ -354,6 +367,8 @@ class WordDocument:
     def __init__(self, path, payload=None):
         self.path = Path(path).resolve()
         self.images = {}
+        self.paragraphs = {}
+        self.is_sheet = False
         self.is_word = True
         payload = read_source(self.path) if payload is None else payload
         try:
@@ -387,6 +402,13 @@ class WordDocument:
             if description:
                 blocks = [Paragraph(description, True), *blocks]
             for block in blocks:
+                if isinstance(block, PageBreak):
+                    if self.layout[-1] and story == "document":
+                        self.layout.append([])
+                        if len(self.layout) > MAX_PAGES:
+                            raise OpenError("DOCX превышает 400 страниц предпросмотра.")
+                        y = MARGIN
+                    continue
                 for items, height in groups(block, MARGIN, SIZE[0] - 2 * MARGIN):
                     if y + height > SIZE[1] - MARGIN:
                         self.layout.append([])
@@ -400,6 +422,7 @@ class WordDocument:
                             continue
                         paragraph = item.paragraph
                         if paragraph not in matches:
+                            self.paragraphs[paragraph] = len(self.paragraphs)
                             count += len(paragraph.text)
                             if count > MAX_TEXT:
                                 raise OpenError("В DOCX больше 400 000 символов.")
@@ -417,7 +440,7 @@ class WordDocument:
                             if left < right:
                                 area = Box.from_pixels((item.x + item.edges[left], item.y,
                                                         item.x + item.edges[right], item.y + item.height), SIZE)
-                                self.text_marks[len(self.layout) - 1].append(Mark(mark.kind, mark.value, area))
+                                self.text_marks[len(self.layout) - 1].append(Mark(mark.kind, mark.value, area, (self.paragraphs[paragraph], start, end)))
                     y += height
                 y += 6
 
@@ -469,11 +492,48 @@ class WordDocument:
     def export(self, target, boxes_by_page, progress=lambda *_: None):
         raster_pdf(self, target, boxes_by_page, progress)
 
-    def export_word(self, target, boxes_by_page, progress=lambda *_: None):
+    def manual_marks(self, index, box):
+        result = []
+        for item in self.layout[index]:
+            if isinstance(item, Line):
+                spans = self._line_chars(item, box)
+                if spans:
+                    start = item.start + spans[0]
+                    end = item.start + spans[-1] + 1
+                    region = Box.from_pixels((item.x + item.edges[spans[0]], item.y,
+                                              item.x + item.edges[spans[-1] + 1], item.y + item.height), SIZE)
+                    result.append(Mark("Вручную", item.paragraph.text[start:end], region,
+                                       (self.paragraphs[item.paragraph], start, end)))
+            elif isinstance(item, ImageArea) and item.unproject(box).area:
+                result.append(Mark("Вручную", "Область на странице", box))
+        if not result:
+            return []
+        return list(dict.fromkeys(result))
+
+    @staticmethod
+    def _line_chars(item, box):
+        if box.top * SIZE[1] + .1 >= item.y + item.height or box.bottom * SIZE[1] - .1 <= item.y:
+            return []
+        return [offset for offset, (left, right) in enumerate(zip(item.edges, item.edges[1:]))
+                if box.left * SIZE[0] + .05 < item.x + right
+                and box.right * SIZE[0] - .05 > item.x + left]
+
+    def export_editable(self, target, marks_by_page, progress=lambda *_: None):
+        edits = defaultdict(dict)
+        for marks in marks_by_page:
+            for mark in marks:
+                if mark.target is not None:
+                    paragraph, lo, hi = mark.target
+                    edits[paragraph][lo, hi] = mark.replacement if mark.replacement is not None else "█"
+        boxes = [[mark.box for mark in marks if mark.target is None] for marks in marks_by_page]
+        self.export_word(target, boxes, progress, edits)
+
+    def export_word(self, target, boxes_by_page, progress=lambda *_: None, edits=None):
         if len(boxes_by_page) != self.pages:
             raise ValueError("Page count mismatch")
         if self.warning or self.failed_ocr:
             raise OpenError("В DOCX есть необработанные участки.")
+        edits = edits or {}
         removed = defaultdict(set)
         covered = defaultdict(list)
         for index, (items, marks) in enumerate(zip(self.layout, boxes_by_page)):
@@ -481,12 +541,7 @@ class WordDocument:
             for item in items:
                 if isinstance(item, Line):
                     for box in marks:
-                        if box.top * SIZE[1] + .1 >= item.y + item.height or box.bottom * SIZE[1] - .1 <= item.y:
-                            continue
-                        for offset, (left, right) in enumerate(zip(item.edges, item.edges[1:])):
-                            if (box.left * SIZE[0] + .05 < item.x + right
-                                    and box.right * SIZE[0] - .05 > item.x + left):
-                                removed[item.paragraph].add(item.start + offset)
+                        removed[item.paragraph].update(item.start + index for index in self._line_chars(item, box))
                 elif isinstance(item, ImageArea):
                     for box in marks:
                         local = item.unproject(box)
@@ -495,17 +550,21 @@ class WordDocument:
         with publish(target, self.path) as stream:
             package = WordPackage(stream)
             try:
-                self._write_blocks(package, self.stories["document"], package.body, "document", removed, covered)
+                self._write_blocks(package, self.stories["document"], package.body, "document", removed, covered, edits)
                 for kind in ("header", "footer"):
                     if self.stories[kind]:
                         part, container = package.story(kind)
-                        self._write_blocks(package, self.stories[kind], container, part, removed, covered)
+                        self._write_blocks(package, self.stories[kind], container, part, removed, covered, edits)
                 package.finish()
             finally:
                 package.zip.close()
 
-    def _write_blocks(self, package, blocks, parent, part, removed, covered):
+    def _write_blocks(self, package, blocks, parent, part, removed, covered, edits):
         for block in blocks:
+            if isinstance(block, PageBreak):
+                paragraph = el(parent, "p")
+                el(el(paragraph, "r"), "br", **{tag("type"): "page"})
+                continue
             if isinstance(block, Paragraph):
                 mask = removed.get(block, set())
                 text = []
@@ -514,6 +573,17 @@ class WordDocument:
                         text.append(char)
                     elif offset - 1 not in mask:
                         text.append("█")
+                replacements = edits.get(self.paragraphs.get(block), {})
+                if replacements:
+                    text = []
+                    last = 0
+                    for (left, right), new in sorted(replacements.items()):
+                        if left < last:
+                            raise OpenError("Замены в одном абзаце перекрываются.")
+                        text.append(block.text[last:left])
+                        text.append(new)
+                        last = right
+                    text.append(block.text[last:])
                 package.paragraph(parent, "".join(text), block.bold)
             elif isinstance(block, Picture):
                 with block.image.copy() as image:
@@ -531,6 +601,6 @@ class WordDocument:
                     for column in range(columns):
                         cell = el(row_node, "tc")
                         if column < len(row):
-                            self._write_blocks(package, row[column], cell, part, removed, covered)
+                            self._write_blocks(package, row[column], cell, part, removed, covered, edits)
                         if not len(cell) or cell[-1].tag != tag("p"):
                             package.paragraph(cell)

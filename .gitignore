@@ -11,6 +11,7 @@ assets/notices/libiconv-1.18.tar.gz
 # Keep documents and credentials out of version control. Only the audited example is committed.
 *.pdf
 *.docx
+*.xlsx
 *.zip
 *.exe
 *.log

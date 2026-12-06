@@ -1,12 +1,18 @@
 """Index archives and open entries in memory, without extracting any path."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from hashlib import sha256
+from os import walk
+from shutil import disk_usage
+from tempfile import gettempdir
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from stat import S_ISLNK
 from zipfile import BadZipFile, ZipFile
 
-from .document import Document, OpenError, SUPPORTED
+from .document import Document, OpenError, SUPPORTED, read_source
 
-FORMATS = (*SUPPORTED, ".docx")
+FORMATS = (*SUPPORTED, ".docx", ".xlsx")
+MAX_QUEUE = 1000
+MIN_FREE = 64 * 1024 * 1024
 MAX_ZIP_ENTRIES = 200
 MAX_ZIP_BYTES = 192 * 1024 * 1024
 MAX_ENTRY_BYTES = 48 * 1024 * 1024
@@ -20,13 +26,17 @@ class Source:
     stamp: tuple | None = None
     reason: str = ""
 
+    @property
+    def suffix(self):
+        return PurePosixPath(self.member.filename).suffix.casefold() if self.member else self.path.suffix.casefold()
+
     def open(self):
         if self.reason:
             raise OpenError(self.reason)
         payload = None
+        if self.stamp is not None and fingerprint(self.path) != self.stamp:
+            raise OpenError("Исходник изменился. Импортируйте его снова.")
         if self.member is not None:
-            if fingerprint(self.path) != self.stamp:
-                raise OpenError("ZIP изменился. Импортируйте его снова.")
             try:
                 with ZipFile(self.path) as archive, archive.open(self.member) as stream:
                     payload = stream.read(MAX_ENTRY_BYTES + 1)
@@ -34,12 +44,24 @@ class Source:
                 raise OpenError("Не удалось прочитать файл внутри ZIP.") from exc
             if len(payload) != self.member.file_size or len(payload) > MAX_ENTRY_BYTES:
                 raise OpenError("Размер файла внутри ZIP не совпадает с заявленным.")
+        else:
+            payload = read_source(self.path)
+        if self.stamp is not None and fingerprint(self.path) != self.stamp:
+            raise OpenError("Исходник изменился во время чтения.")
         location = Path(PurePosixPath(self.member.filename).name) if self.member else self.path
-        if location.suffix.lower() == ".docx":
+        digest = sha256(payload).digest()
+        if self.suffix == ".docx":
             from .word import WordDocument
 
-            return WordDocument(location, payload)
-        return Document(location, payload=payload)
+            document = WordDocument(location, payload)
+        elif self.suffix == ".xlsx":
+            from .sheet import SheetDocument
+
+            document = SheetDocument(location, payload)
+        else:
+            document = Document(location, payload=payload)
+        document.signature = digest
+        return document
 
 
 def fingerprint(path):
@@ -53,15 +75,48 @@ def safe_member(name):
             and ".." not in parts.parts and not any(":" in p for p in parts.parts))
 
 
+def check_space(path=None, required=MIN_FREE):
+    root = Path(path or gettempdir()).resolve()
+    if disk_usage(root).free < required:
+        raise OpenError("Недостаточно места на диске для обработки.")
+
+
+def paths_in(path):
+    if not path.is_dir():
+        yield path, path.name
+        return
+    for folder, directories, names in walk(path, followlinks=False):
+        root = Path(folder)
+        directories[:] = sorted(name for name in directories
+                                if not (root / name).is_symlink() and not (root / name).is_junction())
+        for name in sorted(names):
+            current = root / name
+            if not current.is_symlink():
+                yield current, f"{path.name} › {current.relative_to(path).as_posix()}"
+
+
 def discover(paths):
+    check_space()
+    total = 0
     for item in paths:
         path = Path(item).resolve()
-        suffix = path.suffix.lower()
-        if suffix == ".zip":
-            yield from archive_sources(path)
-        else:
-            reason = "" if suffix in FORMATS else "Формат файла не поддерживается."
-            yield Source(path, path.name, reason=reason)
+        for child, label in paths_in(path):
+            if child.suffix.casefold() == ".zip":
+                found = (replace(source, name=label + source.name[len(child.name):])
+                         for source in archive_sources(child))
+            else:
+                reason = "" if child.suffix.casefold() in FORMATS else "Формат файла не поддерживается."
+                try:
+                    stamp = fingerprint(child) if not reason else None
+                except OSError:
+                    stamp, reason = None, "Файл недоступен."
+                found = iter((Source(child, label, stamp=stamp, reason=reason),))
+            for source in found:
+                if total >= MAX_QUEUE:
+                    yield Source(path, "Оставшиеся файлы", reason="Достигнут лимит в 1000 файлов за импорт.")
+                    return
+                yield source
+                total += 1
 
 
 def archive_sources(path):

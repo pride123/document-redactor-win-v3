@@ -26,6 +26,8 @@ class Mark:
     kind: str
     value: str = field(repr=False)
     box: Box
+    target: tuple | None = None
+    replacement: str | None = field(default=None, repr=False)
 
 
 def digits(value):

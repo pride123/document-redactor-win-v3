@@ -267,14 +267,15 @@ class Workflow(unittest.TestCase):
             app._activate(2)
             wait_until(lambda: bool(app.photo))
             self.assertEqual(app.format_var.get(), "Word (.docx)")
-            with patch.object(app, "_show_results") as summary:
+            with patch.object(app, "_show_results") as summary, \
+                    patch.object(app, "_confirm_package", side_effect=app._publish_prepared):
                 app.batch_path(result, True)
                 wait_until(lambda: not app.exporting)
                 summary.assert_called_once()
                 results = summary.call_args.args[1]
                 self.assertEqual([entry.saved for entry in results], [False, False, True, False])
             with ZipFile(result) as archive:
-                self.assertEqual(archive.namelist(), ["example — очищено.docx"])
+                self.assertEqual(archive.namelist(), ["Документ 003 — очищено.docx"])
         finally:
             app.attempt_close()
 

@@ -6,7 +6,9 @@ from tkinter import ttk
 from PIL import Image, ImageTk
 from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP, TkinterDnD
 
+from .batch_view import BatchView
 from .detect import Mark
+from .editor_tools import EditorTools
 from .review import ReviewQueue, TITLE, FORMATS
 from .geometry import Box
 
@@ -19,7 +21,7 @@ BACK = "#eef3f3"
 DESK = "#dfe8e9"
 
 
-class App(ReviewQueue, TkinterDnD.Tk):
+class App(ReviewQueue, EditorTools, BatchView, TkinterDnD.Tk):
     def __init__(self):
         super().__init__()
         self.title(TITLE)
@@ -30,6 +32,7 @@ class App(ReviewQueue, TkinterDnD.Tk):
         self.configure(background=BACK)
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="document")
         self._init_queue()
+        self.mode_is_batch = False
         self.page = 0
         self.preview_page = None
         self.preview_image = self.photo = None
@@ -70,23 +73,31 @@ class App(ReviewQueue, TkinterDnD.Tk):
         self._label(top, TITLE, size=17, bold=True).pack(side="left")
         self.batch_button = ttk.Button(top, text="Пакетный экспорт…", command=self.choose_batch)
         self.batch_button.pack(side="right")
+        ttk.Button(top, text="Добавить папку…", command=self.choose_directory).pack(side="right", padx=(0, 6))
         self.open_button = ttk.Button(top, text="Добавить файлы…", command=self.choose_file)
         self.open_button.pack(side="right", padx=(0, 6))
 
         actions = tk.Frame(header, bg=PAPER)
         actions.pack(fill="x", pady=(6, 0))
-        self.export_button = ttk.Button(actions, text="Экспорт очищенной копии",
+        self.individual_actions = ttk.Frame(actions)
+        self.individual_actions.pack(side="right")
+        self.action_bar = actions
+        self.export_button = ttk.Button(self.individual_actions, text="Экспорт очищенной копии",
                                         style="Primary.TButton", command=self.choose_export)
         self.export_button.pack(side="right")
-        self.format_box = ttk.Combobox(actions, values=tuple(FORMATS), textvariable=self.format_var,
+        self.format_box = ttk.Combobox(self.individual_actions, values=tuple(FORMATS), textvariable=self.format_var,
                                        state="readonly", width=13, exportselection=False)
         self.format_box.pack(side="right", padx=(6, 8))
         self.format_box.bind("<<ComboboxSelected>>", self._format_changed)
-        self._label(actions, "Формат", fg=MUTED).pack(side="right")
+        self._label(self.individual_actions, "Формат", fg=MUTED).pack(side="right")
+        self.editor_mode_button = ttk.Button(actions, text="Редактор", command=lambda: self._mode(False), state="disabled")
+        self.editor_mode_button.pack(side="left")
+        self.batch_mode_button = ttk.Button(actions, text="Пакетная обработка", command=lambda: self._mode(True))
+        self.batch_mode_button.pack(side="left", padx=(6, 8))
         self.filename = self._label(actions, "Документы не добавлены", fg=MUTED, anchor="w", width=1)
         self.filename.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
-        body = tk.Frame(self, bg=BACK, padx=10, pady=8)
+        body = self.editor = tk.Frame(self, bg=BACK, padx=10, pady=8)
         body.pack(fill="both", expand=True)
         body.columnconfigure(1, weight=1)
         body.rowconfigure(0, weight=1)
@@ -109,12 +120,13 @@ class App(ReviewQueue, TkinterDnD.Tk):
         file_scroll.pack(side="right", fill="y")
         self.files.configure(yscrollcommand=file_scroll.set)
         self.files.bind("<<TreeviewSelect>>", self._file_selected)
-        self._label(left, "Страницы", size=11, bold=True, padx=9, pady=6).pack(anchor="w")
+        self.page_section_title = self._label(left, "Страницы", size=11, bold=True, padx=9, pady=6)
+        self.page_section_title.pack(anchor="w")
         page_panel = tk.Frame(left, bg=PAPER)
         page_panel.pack(fill="both", expand=True, padx=(6, 4), pady=(0, 6))
         self.pages = ttk.Treeview(page_panel, columns=("state",), show="tree", selectmode="browse", height=4)
-        self.pages.column("#0", width=105, minwidth=70, stretch=True)
-        self.pages.column("state", width=118, minwidth=105, stretch=False)
+        self.pages.column("#0", width=132, minwidth=76, stretch=True)
+        self.pages.column("state", width=96, minwidth=92, stretch=False)
         self.pages.pack(side="left", fill="both", expand=True)
         scroll_pages = ttk.Scrollbar(page_panel, orient="vertical", command=self.pages.yview)
         scroll_pages.pack(side="right", fill="y")
@@ -167,7 +179,7 @@ class App(ReviewQueue, TkinterDnD.Tk):
         self.findings_info.pack(fill="x", pady=(0, 5))
         findings_panel = tk.Frame(right, bg=PAPER)
         findings_panel.pack(fill="both", expand=True, padx=(8, 4))
-        self.findings = ttk.Treeview(findings_panel, columns=("kind", "value"), show="headings", selectmode="browse", height=5)
+        self.findings = ttk.Treeview(findings_panel, columns=("kind", "value"), show="headings", selectmode="browse", height=3)
         self.findings.heading("kind", text="Тип", anchor="w")
         self.findings.heading("value", text="Значение", anchor="w")
         self.findings.column("kind", width=96, minwidth=84, stretch=False)
@@ -185,11 +197,25 @@ class App(ReviewQueue, TkinterDnD.Tk):
         self.goto_button.pack(side="left")
         self.remove_button = ttk.Button(buttons, text="Снять отметку", command=self.remove_selected)
         self.remove_button.pack(side="left", padx=(5, 0))
-        self._label(right, "Протяните мышью по странице, чтобы добавить отметку.",
+        tools = tk.Frame(right, bg=PAPER)
+        tools.pack(fill="x", padx=8, pady=(0, 4))
+        self.undo_button = ttk.Button(tools, text="Отменить правку", command=self.undo_mark)
+        self.undo_button.pack(side="left")
+        self.profile_button = ttk.Button(tools, text="Профиль замены…", command=self.choose_profile)
+        self.profile_button.pack(side="right")
+        self.change_panel = tk.Frame(right, bg=PAPER)
+        self.change_note = self._label(self.change_panel, "", fg=MUTED, justify="left", anchor="w", wraplength=265)
+        self.change_note.pack(fill="x")
+        self.change_button = ttk.Button(self.change_panel, text="Изменить замену…", command=self.change_mark)
+        self.change_button.pack(fill="x", pady=(3, 0))
+        self._label(right, "Выделите область мышью, чтобы добавить отметку.",
                     fg=MUTED, anchor="w", justify="left", wraplength=270, padx=9).pack(fill="x", pady=(0, 5))
         self.review_button = ttk.Button(right, text="Подтвердить проверку", command=self.confirm_review)
         self.review_button.pack(fill="x", padx=8, pady=(0, 8))
-        footer = tk.Frame(self, bg=PAPER, padx=12, pady=5)
+        self._build_batch(self)
+        self.batch_view.drop_target_register(DND_FILES)
+        self.batch_view.dnd_bind("<<Drop>>", self._drop)
+        footer = self.footer = tk.Frame(self, bg=PAPER, padx=12, pady=5)
         footer.pack(fill="x")
         status_bar = tk.Frame(footer, bg=PAPER)
         status_bar.pack(fill="x")
@@ -201,6 +227,7 @@ class App(ReviewQueue, TkinterDnD.Tk):
         self.format_note.pack(fill="x")
         self.format_note.bind("<Configure>", lambda e: self.format_note.configure(wraplength=max(1, e.width - 6)))
         self.bind("<Control-o>", lambda _: self.choose_file())
+        self.bind("<Control-z>", lambda _: self.undo_mark())
         self.bind("<Control-s>", lambda _: self.choose_export())
 
     def _task(self, call, on_success, on_error):
@@ -283,6 +310,8 @@ class App(ReviewQueue, TkinterDnD.Tk):
             info = "Ожидает автоматического поиска."
         elif warning:
             info = warning
+        elif self.current.phase == "Требует внимания" and self.current.detail.startswith(("В копии", "Повторный", "В PDF", "В книге")):
+            info = self.current.detail
         elif self.current.auto_counts[self.page] == 0:
             info = "Автоматически ничего не найдено. Проверь документ вручную."
         else:
@@ -325,7 +354,8 @@ class App(ReviewQueue, TkinterDnD.Tk):
         self.page_bounds = self.photo = None
         width = self.canvas.winfo_width()
         height = self.canvas.winfo_height()
-        self.page_label.configure(text=f"Страница {self.page + 1} из {self.document.pages}"
+        self.page_label.configure(text=(self.current.labels[self.page] if self.current.labels
+                                       else f"Страница {self.page + 1} из {self.document.pages}")
                                   if self.document else "Предпросмотр")
         if self.preview_image is None:
             self.canvas.configure(scrollregion=(0, 0, width, height))
@@ -339,7 +369,7 @@ class App(ReviewQueue, TkinterDnD.Tk):
             self.canvas.create_text(width / 2, height / 2 - 12, text=title, fill=INK,
                                     font=("Segoe UI", 16, "bold"), tags="placeholder")
             if self.current is None:
-                self.canvas.create_text(width / 2, height / 2 + 22, text="PDF, DOCX, PNG, JPEG",
+                self.canvas.create_text(width / 2, height / 2 + 22, text="PDF, DOCX, XLSX, PNG, JPEG",
                                         fill=MUTED, font=("Segoe UI", 11))
             self.zoom_label.configure(text="")
             return
@@ -446,7 +476,22 @@ class App(ReviewQueue, TkinterDnD.Tk):
         rect = min(x0, x1) - left, min(y0, y1) - top, max(x0, x1) - left, max(y0, y1) - top
         box = Box.from_pixels(rect, (width, height))
         if box.area:
-            self.marks[self.page].append(Mark("Вручную", "Область на странице", box))
+            if self.current.editable and hasattr(self.document, "manual_marks"):
+                additions = self.document.manual_marks(self.page, box)
+            else:
+                additions = [Mark("Вручную", "Область на странице", box)]
+            if not additions:
+                self.status.configure(text="Выделение не захватывает редактируемое содержимое.")
+                return
+            self._remember()
+            for item in additions:
+                if item.target is not None:
+                    key = item.target[:-2]
+                    left, right = item.target[-2:]
+                    self.marks[self.page][:] = [mark for mark in self.marks[self.page]
+                        if mark.target is None or mark.target[:-2] != key
+                        or mark.target[-1] <= left or mark.target[-2] >= right]
+            self.marks[self.page].extend(additions)
             self.selection = len(self.marks[self.page]) - 1
             self._edited()
             self._show_findings()
@@ -464,6 +509,7 @@ class App(ReviewQueue, TkinterDnD.Tk):
     def remove_selected(self):
         if self.selection is None or self.exporting:
             return
+        self._remember()
         del self.marks[self.page][self.selection]
         self.selection = None
         self._edited()

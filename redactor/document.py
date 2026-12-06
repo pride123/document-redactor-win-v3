@@ -48,6 +48,7 @@ def rgb_image(payload):
 
 class Document:
     is_word = False
+    is_sheet = False
     warning = ""
 
     def __init__(self, path, payload=None):
@@ -73,6 +74,7 @@ class Document:
     def close(self):
         if self.pdf is not None:
             self.pdf.close()
+            self.pdf = None
         if self.image is not None:
             self.image.close()
 

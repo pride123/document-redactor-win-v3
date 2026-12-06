@@ -15,12 +15,16 @@ def package(root):
         raise FileNotFoundError("Run PyInstaller before packaging")
     licenses = app / "Licenses"
     licenses.mkdir(exist_ok=True)
-    for project in ("pypdfium2", "pillow", "tesserocr", "tkinterdnd2", "pyinstaller"):
+    for project in ("pypdfium2", "pillow", "tesserocr", "tkinterdnd2", "pyinstaller", "openpyxl", "et-xmlfile", "defusedxml"):
         dist = distribution(project)
         for entry in dist.files:
             parts = entry.parts
             if len(parts) >= 3 and parts[0].endswith(".dist-info") and parts[1] == "licenses":
                 target = licenses.joinpath(project, *parts[2:])
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(dist.locate_file(entry), target)
+            elif len(parts) == 2 and parts[0].endswith(".dist-info") and parts[1].upper().startswith(("LICENSE", "LICENCE")):
+                target = licenses.joinpath(project, parts[1])
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(dist.locate_file(entry), target)
     shutil.copyfile(Path(sys.base_prefix) / "LICENSE.txt", licenses / "CPython.txt")
