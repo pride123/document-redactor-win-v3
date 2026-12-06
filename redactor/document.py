@@ -1,7 +1,6 @@
 import math
 import os
 import sys
-import tempfile
 from pathlib import Path
 from contextlib import closing
 
@@ -12,7 +11,7 @@ from tesserocr import OEM, PSM, RIL, PyTessBaseAPI
 
 from .detect import combine, find_marks
 from .geometry import Box
-from .pdf_output import ImagePdf
+from .output import raster_pdf
 
 MAX_PDF_PIXELS = 24_000_000
 MAX_IMAGE_PIXELS = 48_000_000
@@ -25,18 +24,39 @@ class OpenError(Exception):
     pass
 
 
+def read_source(path):
+    with path.open("rb") as stream:
+        payload = stream.read(MAX_INPUT_BYTES + 1)
+    if len(payload) > MAX_INPUT_BYTES:
+        raise OpenError("Размер исходного файла превышает 512 МБ.")
+    return payload
+
+
+def rgb_image(payload):
+    from io import BytesIO
+
+    with Image.open(BytesIO(payload), formats=["PNG", "JPEG"]) as image:
+        if image.width * image.height > MAX_IMAGE_PIXELS:
+            raise OpenError("Размер изображения превышает 48 мегапикселей.")
+        if getattr(image, "n_frames", 1) != 1:
+            raise OpenError("Выберите статическое изображение.")
+        with ImageOps.exif_transpose(image).convert("RGBA") as alpha:
+            result = Image.new("RGB", alpha.size, "white")
+            result.paste(alpha, mask=alpha.getchannel("A"))
+            return result
+
+
 class Document:
-    def __init__(self, path):
+    is_word = False
+    warning = ""
+
+    def __init__(self, path, payload=None):
         self.path = Path(path).resolve()
         self.pdf = None
         self.image = None
-        self.analysis = None
         if self.path.suffix.lower() not in SUPPORTED:
             raise OpenError("Выберите PDF, PNG или JPEG.")
-        with self.path.open("rb") as stream:
-            payload = stream.read(MAX_INPUT_BYTES + 1)
-        if len(payload) > MAX_INPUT_BYTES:
-            raise OpenError("Размер исходного файла превышает 512 МБ.")
+        payload = read_source(self.path) if payload is None else payload
         if self.path.suffix.lower() == ".pdf":
             try:
                 self.pdf = pdfium.PdfDocument(payload)
@@ -47,17 +67,7 @@ class Document:
                 self.close()
                 raise OpenError("В PDF нет страниц.")
         else:
-            from io import BytesIO
-
-            with Image.open(BytesIO(payload), formats=["PNG", "JPEG"]) as image:
-                if image.width * image.height > MAX_IMAGE_PIXELS:
-                    raise OpenError("Размер изображения превышает 48 мегапикселей.")
-                if getattr(image, "n_frames", 1) != 1:
-                    raise OpenError("Выберите статическое изображение.")
-                upright = ImageOps.exif_transpose(image)
-                alpha = upright.convert("RGBA")
-                self.image = Image.new("RGB", alpha.size, "white")
-                self.image.paste(alpha, mask=alpha.getchannel("A"))
+            self.image = rgb_image(payload)
             self.pages = 1
 
     def close(self):
@@ -138,41 +148,25 @@ class Document:
             gray.thumbnail((4500, 4500), Image.Resampling.LANCZOS)
             return ocr_marks(gray, extra_turn), ""
 
+    def raster(self, index, boxes):
+        if self.image is None:
+            with closing(self.pdf[index]) as page, closing(self._render(page, 300 / 72)) as bitmap:
+                image = bitmap.to_pil().convert("RGB")
+                points = page.get_size()
+        else:
+            image = self.image.copy()
+            points = image.width * 72 / 150, image.height * 72 / 150
+        for box in boxes:
+            image.paste((0, 0, 0), box.pixels(image.size))
+        return image, points
+
     def export(self, target, boxes_by_page, progress=lambda *_: None):
-        target = Path(target).resolve()
-        if target == self.path or target.exists():
-            raise FileExistsError(target)
-        if len(boxes_by_page) != self.pages:
-            raise ValueError("Page count mismatch")
-        temporary = None
-        try:
-            # The only file written before publication contains already redacted pixels.
-            with tempfile.NamedTemporaryFile(
-                mode="wb", dir=target.parent, prefix=".redacted-", suffix=".part", delete=False,
-            ) as stream:
-                temporary = Path(stream.name)
-                writer = ImagePdf(stream, self.pages)
-                for index, marks in enumerate(boxes_by_page):
-                    progress(index + 1, self.pages)
-                    if self.image is None:
-                        with closing(self.pdf[index]) as page, closing(self._render(page, 300 / 72)) as bitmap:
-                            image = bitmap.to_pil().convert("RGB")
-                            points = page.get_size()
-                    else:
-                        image = self.image.copy()
-                        points = image.width * 72 / 150, image.height * 72 / 150
-                    with image:
-                        for box in marks:
-                            image.paste((0, 0, 0), box.pixels(image.size))
-                        writer.add_page(image, points)
-                writer.finish()
-                stream.flush()
-                os.fsync(stream.fileno())
-            # Windows rename publishes atomically and refuses an existing destination.
-            temporary.rename(target)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        raster_pdf(self, target, boxes_by_page, progress)
+
+    def export_word(self, target, boxes_by_page, progress=lambda *_: None):
+        from .word_output import raster_word
+
+        raster_word(self, target, boxes_by_page, progress)
 
 
 def set_ocr_image(engine, image):

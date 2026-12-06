@@ -207,8 +207,9 @@ class Acceptance(unittest.TestCase):
             app.canvas.event_generate("<ButtonPress-1>", x=x, y=y)
             app.canvas.event_generate("<ButtonRelease-1>", x=x+30, y=y+22)
             self.assertEqual(len(app.marks[0]), original_marks + 1)
-            with patch("redactor.ui.filedialog.asksaveasfilename", return_value=str(target)), \
-                 patch("redactor.ui.messagebox.showinfo"), patch("redactor.ui.messagebox.showerror") as error:
+            app.confirm_review()
+            with patch("redactor.review.filedialog.asksaveasfilename", return_value=str(target)), \
+                 patch("redactor.review.messagebox.showinfo"), patch("redactor.review.messagebox.showerror") as error:
                 app.export_button.invoke()
                 wait_for(lambda: not app.exporting)
                 error.assert_not_called()

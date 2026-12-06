@@ -23,8 +23,8 @@ def main():
         )
         root.destroy()
         return 1
-    if len(sys.argv) == 2:
-        app.after(0, app.open_path, Path(sys.argv[1]))
+    if len(sys.argv) > 1:
+        app.after(0, app.import_paths, tuple(map(Path, sys.argv[1:])))
     app.mainloop()
     return 0
 

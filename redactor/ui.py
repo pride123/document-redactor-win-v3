@@ -1,17 +1,15 @@
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from queue import Empty, SimpleQueue
-from tkinter import filedialog, messagebox, ttk
+from tkinter import ttk
 
 from PIL import Image, ImageTk
 from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP, TkinterDnD
 
 from .detect import Mark
-from .document import Document, OpenError
+from .review import ReviewQueue, TITLE, FORMATS
 from .geometry import Box
 
-TITLE = "Обезличивание документов"
 INK = "#162a35"
 MUTED = "#4d6570"
 TEAL = "#00665c"
@@ -21,19 +19,17 @@ BACK = "#eef3f3"
 DESK = "#dfe8e9"
 
 
-class App(TkinterDnD.Tk):
+class App(ReviewQueue, TkinterDnD.Tk):
     def __init__(self):
         super().__init__()
         self.title(TITLE)
-        self.geometry("1320x820")
-        self.minsize(1000, 660)
+        width = min(1320, self.winfo_screenwidth() - 34)
+        height = min(790, self.winfo_screenheight() - 93)
+        self.geometry(f"{width}x{height}")
+        self.minsize(930, 565)
         self.configure(background=BACK)
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="document")
-        self.document = None
-        self.opening = self.scanning = self.exporting = self.dirty = False
-        self.marks = []
-        self.scan_warnings = []
-        self.scanned = 0
+        self._init_queue()
         self.page = 0
         self.preview_page = None
         self.preview_image = self.photo = None
@@ -56,7 +52,7 @@ class App(TkinterDnD.Tk):
         style.configure("Primary.TButton", background=TEAL, foreground=PAPER, bordercolor=TEAL)
         style.map("Primary.TButton", background=[("disabled", "#547772"), ("active", "#005249")],
                   foreground=[("disabled", PAPER)])
-        style.configure("Treeview", background=PAPER, fieldbackground=PAPER, rowheight=32, borderwidth=0)
+        style.configure("Treeview", background=PAPER, fieldbackground=PAPER, rowheight=max(23, round(18 * float(self.tk.call("tk", "scaling")))), borderwidth=0)
         style.map("Treeview", background=[("selected", "#d0eeea")], foreground=[("selected", INK)])
         style.configure("Treeview.Heading", padding=(7, 7), background=BACK, bordercolor=BORDER)
         style.configure("TProgressbar", background=TEAL, troughcolor=BACK, bordercolor=BORDER)
@@ -67,30 +63,58 @@ class App(TkinterDnD.Tk):
         return tk.Label(parent, text=text, bg=bg, fg=fg, font=("Segoe UI", size, weight), **kwargs)
 
     def _layout(self):
-        header = tk.Frame(self, bg=PAPER, padx=20, pady=14)
+        header = tk.Frame(self, bg=PAPER, padx=14, pady=8)
         header.pack(fill="x")
-        self._label(header, TITLE, size=19, bold=True).pack(anchor="w")
-        actions = tk.Frame(header, bg=PAPER)
-        actions.pack(fill="x", pady=(10, 0))
-        self.open_button = ttk.Button(actions, text="Открыть файл", command=self.choose_file)
-        self.open_button.pack(side="left")
-        self.export_button = ttk.Button(actions, text="Сохранить копию PDF", style="Primary.TButton",
-                                        command=self.choose_export)
-        self.export_button.pack(side="left", padx=(8, 14))
-        self.filename = self._label(actions, "PDF, PNG или JPEG", fg=MUTED, anchor="w")
-        self.filename.pack(side="left", fill="x", expand=True)
+        top = tk.Frame(header, bg=PAPER)
+        top.pack(fill="x")
+        self._label(top, TITLE, size=17, bold=True).pack(side="left")
+        self.batch_button = ttk.Button(top, text="Пакетный экспорт…", command=self.choose_batch)
+        self.batch_button.pack(side="right")
+        self.open_button = ttk.Button(top, text="Добавить файлы…", command=self.choose_file)
+        self.open_button.pack(side="right", padx=(0, 6))
 
-        body = tk.Frame(self, bg=BACK, padx=14, pady=12)
+        actions = tk.Frame(header, bg=PAPER)
+        actions.pack(fill="x", pady=(6, 0))
+        self.export_button = ttk.Button(actions, text="Экспорт очищенной копии",
+                                        style="Primary.TButton", command=self.choose_export)
+        self.export_button.pack(side="right")
+        self.format_box = ttk.Combobox(actions, values=tuple(FORMATS), textvariable=self.format_var,
+                                       state="readonly", width=13, exportselection=False)
+        self.format_box.pack(side="right", padx=(6, 8))
+        self.format_box.bind("<<ComboboxSelected>>", self._format_changed)
+        self._label(actions, "Формат", fg=MUTED).pack(side="right")
+        self.filename = self._label(actions, "Документы не добавлены", fg=MUTED, anchor="w", width=1)
+        self.filename.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        body = tk.Frame(self, bg=BACK, padx=10, pady=8)
         body.pack(fill="both", expand=True)
         body.columnconfigure(1, weight=1)
         body.rowconfigure(0, weight=1)
-        left = tk.Frame(body, bg=PAPER, highlightbackground=BORDER, highlightthickness=1)
+        left = tk.Frame(body, bg=PAPER, width=260, highlightbackground=BORDER, highlightthickness=1)
         left.grid(row=0, column=0, sticky="ns")
-        self._label(left, "Страницы", size=12, bold=True, padx=12, pady=10).pack(anchor="w")
+        left.pack_propagate(False)
+        self._label(left, "Документы", size=11, bold=True, padx=9, pady=6).pack(anchor="w")
+        self.review_count = self._label(left, "Файлы появятся здесь.", fg=MUTED, padx=9,
+                                        justify="left", anchor="w", wraplength=236)
+        self.review_count.pack(fill="x")
+        files_panel = tk.Frame(left, bg=PAPER)
+        files_panel.pack(fill="both", expand=True, padx=(6, 4), pady=(4, 0))
+        self.files = ttk.Treeview(files_panel, columns=("name", "state"), show="headings", selectmode="browse", height=5)
+        self.files.heading("name", text="Файл", anchor="w")
+        self.files.heading("state", text="Статус", anchor="w")
+        self.files.column("name", width=143, minwidth=70, stretch=True)
+        self.files.column("state", width=93, minwidth=92, stretch=False)
+        self.files.pack(side="left", fill="both", expand=True)
+        file_scroll = ttk.Scrollbar(files_panel, orient="vertical", command=self.files.yview)
+        file_scroll.pack(side="right", fill="y")
+        self.files.configure(yscrollcommand=file_scroll.set)
+        self.files.bind("<<TreeviewSelect>>", self._file_selected)
+        self._label(left, "Страницы", size=11, bold=True, padx=9, pady=6).pack(anchor="w")
         page_panel = tk.Frame(left, bg=PAPER)
-        page_panel.pack(fill="both", expand=True)
-        self.pages = ttk.Treeview(page_panel, show="tree", selectmode="browse", height=5)
-        self.pages.column("#0", width=132, stretch=False)
+        page_panel.pack(fill="both", expand=True, padx=(6, 4), pady=(0, 6))
+        self.pages = ttk.Treeview(page_panel, columns=("state",), show="tree", selectmode="browse", height=4)
+        self.pages.column("#0", width=105, minwidth=70, stretch=True)
+        self.pages.column("state", width=118, minwidth=105, stretch=False)
         self.pages.pack(side="left", fill="both", expand=True)
         scroll_pages = ttk.Scrollbar(page_panel, orient="vertical", command=self.pages.yview)
         scroll_pages.pack(side="right", fill="y")
@@ -98,7 +122,7 @@ class App(TkinterDnD.Tk):
         self.pages.bind("<<TreeviewSelect>>", self._page_selected)
 
         center = tk.Frame(body, bg=PAPER, highlightbackground=BORDER, highlightthickness=1)
-        center.grid(row=0, column=1, padx=10, sticky="nsew")
+        center.grid(row=0, column=1, padx=8, sticky="nsew")
         bar = tk.Frame(center, bg=PAPER, padx=8, pady=6)
         bar.pack(fill="x")
         self.page_label = self._label(bar, "Предпросмотр", bold=True)
@@ -130,20 +154,20 @@ class App(TkinterDnD.Tk):
         self.canvas.bind("<MouseWheel>", lambda e: self._wheel(e, "y"))
         self.canvas.bind("<Shift-MouseWheel>", lambda e: self._wheel(e, "x"))
         self.canvas.bind("<Control-MouseWheel>", lambda e: self._wheel(e, "zoom"))
-        for widget in (self, self.canvas, self.pages):
+        for widget in (self, self.canvas, self.files, self.pages):
             widget.drop_target_register(DND_FILES)
             widget.dnd_bind("<<Drop>>", self._drop)
 
-        right = tk.Frame(body, width=312, bg=PAPER, highlightbackground=BORDER, highlightthickness=1)
+        right = tk.Frame(body, width=296, bg=PAPER, highlightbackground=BORDER, highlightthickness=1)
         right.grid(row=0, column=2, sticky="ns")
         right.pack_propagate(False)
-        self._label(right, "Найденные данные", size=12, bold=True, padx=12, pady=10).pack(anchor="w")
+        self._label(right, "Найденные данные", size=11, bold=True, padx=9, pady=6).pack(anchor="w")
         self.findings_info = self._label(right, "Откройте документ для поиска.", fg=MUTED,
-                                         anchor="w", justify="left", wraplength=278, padx=12)
-        self.findings_info.pack(fill="x", pady=(0, 10))
+                                         anchor="w", justify="left", wraplength=273, padx=9)
+        self.findings_info.pack(fill="x", pady=(0, 5))
         findings_panel = tk.Frame(right, bg=PAPER)
         findings_panel.pack(fill="both", expand=True, padx=(8, 4))
-        self.findings = ttk.Treeview(findings_panel, columns=("kind", "value"), show="headings", selectmode="browse")
+        self.findings = ttk.Treeview(findings_panel, columns=("kind", "value"), show="headings", selectmode="browse", height=5)
         self.findings.heading("kind", text="Тип", anchor="w")
         self.findings.heading("value", text="Значение", anchor="w")
         self.findings.column("kind", width=96, minwidth=84, stretch=False)
@@ -153,21 +177,29 @@ class App(TkinterDnD.Tk):
         scroll_findings.pack(side="right", fill="y")
         self.findings.configure(yscrollcommand=scroll_findings.set)
         self.findings.bind("<<TreeviewSelect>>", self._mark_selected)
+        self.findings.bind("<Double-1>", lambda _: self._show_mark())
         self.findings.bind("<Delete>", lambda _: self.remove_selected())
-        self.remove_button = ttk.Button(right, text="Убрать выделение", command=self.remove_selected)
-        self.remove_button.pack(fill="x", padx=12, pady=(8, 6))
-        self._label(right, "Протяните мышью, чтобы добавить область. Правый щелчок по области убирает её.",
-                    fg=MUTED, anchor="w", justify="left", wraplength=278, padx=12).pack(fill="x", pady=(0, 12))
-        footer = tk.Frame(self, bg=PAPER, padx=18, pady=8)
+        buttons = tk.Frame(right, bg=PAPER)
+        buttons.pack(fill="x", padx=8, pady=(6, 5))
+        self.goto_button = ttk.Button(buttons, text="К месту", command=self._show_mark)
+        self.goto_button.pack(side="left")
+        self.remove_button = ttk.Button(buttons, text="Снять отметку", command=self.remove_selected)
+        self.remove_button.pack(side="left", padx=(5, 0))
+        self._label(right, "Протяните мышью по странице, чтобы добавить отметку.",
+                    fg=MUTED, anchor="w", justify="left", wraplength=270, padx=9).pack(fill="x", pady=(0, 5))
+        self.review_button = ttk.Button(right, text="Подтвердить проверку", command=self.confirm_review)
+        self.review_button.pack(fill="x", padx=8, pady=(0, 8))
+        footer = tk.Frame(self, bg=PAPER, padx=12, pady=5)
         footer.pack(fill="x")
-        self._label(footer, "В копии текст не выделяется, исходная электронная подпись не сохраняется.",
-                    fg=MUTED).pack(anchor="w")
         status_bar = tk.Frame(footer, bg=PAPER)
-        status_bar.pack(fill="x", pady=(5, 0))
-        self.status = self._label(status_bar, "Перетащите файл в окно или откройте его кнопкой.", anchor="w")
+        status_bar.pack(fill="x")
+        self.status = self._label(status_bar, "Перетащите файлы или ZIP в окно.", anchor="w", width=1)
         self.status.pack(side="left", fill="x", expand=True)
-        self.progress = ttk.Progressbar(status_bar, length=150)
+        self.progress = ttk.Progressbar(status_bar, length=110)
         self.progress.pack(side="right")
+        self.format_note = self._label(footer, "", fg=MUTED, anchor="w", justify="left", width=1, wraplength=890)
+        self.format_note.pack(fill="x")
+        self.format_note.bind("<Configure>", lambda e: self.format_note.configure(wraplength=max(1, e.width - 6)))
         self.bind("<Control-o>", lambda _: self.choose_file())
         self.bind("<Control-s>", lambda _: self.choose_export())
 
@@ -187,116 +219,15 @@ class App(TkinterDnD.Tk):
 
         self.after(35, poll)
 
-    def _controls(self):
-        blocked = self.opening or self.scanning or self.exporting
-        self.open_button.configure(state="disabled" if blocked else "normal")
-        self.export_button.configure(state="normal" if self.document and not blocked else "disabled")
-        for button in (self.fit_button, self.plus_button, self.minus_button):
-            button.configure(state="normal" if self.preview_image is not None else "disabled")
-        self.remove_button.configure(state="normal" if self.selection is not None and not self.exporting else "disabled")
-
     def _drop(self, event):
         try:
             files = self.tk.splitlist(event.data)
         except tk.TclError:
             return REFUSE_DROP
-        if len(files) != 1:
-            self.status.configure(text="Перетащите один файл.")
+        if not files or self.opening or self.exporting:
             return REFUSE_DROP
-        if self.opening or self.scanning or self.exporting:
-            return REFUSE_DROP
-        self.after_idle(self.open_path, Path(files[0]))
+        self.after_idle(self.import_paths, tuple(map(Path, files)))
         return COPY
-
-    def choose_file(self):
-        if self.opening or self.scanning or self.exporting:
-            return
-        path = filedialog.askopenfilename(parent=self, title="Открыть документ",
-                                          filetypes=[("PDF, PNG и JPEG", "*.pdf *.png *.jpg *.jpeg")])
-        if path:
-            self.open_path(Path(path))
-
-    def open_path(self, path):
-        if self.opening or self.scanning or self.exporting:
-            return
-        if self.dirty and not messagebox.askyesno(TITLE, "Открыть другой файл и сбросить текущие выделения?", parent=self):
-            return
-        self.opening = True
-        self.status.configure(text="Открытие документа…")
-        self._controls()
-
-        def opened(document):
-            previous = self.document
-            if previous:
-                self.worker.submit(previous.close)
-            self.document = document
-            self.opening = self.dirty = False
-            self.scanning = True
-            self.filename.configure(text=document.path.name)
-            self.marks = [[] for _ in range(document.pages)]
-            self.scan_warnings = [None] * document.pages
-            self.scanned = 0
-            self.page = 0
-            self.preview_page = None
-            self.preview_image = None
-            self.zoom = self.selection = None
-            self.pages.delete(*self.pages.get_children())
-            for index in range(document.pages):
-                self.pages.insert("", "end", iid=str(index), text=f"  {index + 1}")
-            self.pages.selection_set("0")
-            self.progress.configure(maximum=document.pages, value=0)
-            self._show_findings()
-            self._draw()
-            self._request_preview()
-            self._scan_next()
-
-        def failed(exc):
-            self.opening = False
-            self._controls()
-            self._status()
-            info = str(exc) if isinstance(exc, OpenError) else "Не удалось прочитать файл. Проверьте его формат и доступность."
-            messagebox.showerror(TITLE, info, parent=self)
-
-        self._task(lambda: Document(path), opened, failed)
-
-    def _scan_next(self):
-        index = self.scanned
-        self.status.configure(text=f"Поиск данных · страница {index + 1} из {self.document.pages}")
-        self._controls()
-
-        def done(result):
-            found, warning = result
-            self.marks[index][0:0] = found
-            if index == self.page and self.selection is not None:
-                self.selection += len(found)
-            self.scan_warnings[index] = warning
-            self.scanned += 1
-            self.progress.configure(value=self.scanned)
-            if index == self.page:
-                self._show_findings()
-                self._overlay()
-            if self.scanned < self.document.pages:
-                self._scan_next()
-            else:
-                self.scanning = False
-                self._controls()
-                self._status()
-
-        document = self.document
-        self._task(lambda: document.scan(index), done,
-                   lambda _: done(([], "Поиск на странице не завершён. Проверьте её вручную.")))
-
-    def _status(self):
-        if self.document:
-            count = sum(map(len, self.marks))
-            warnings = sum(bool(warning) for warning in self.scan_warnings)
-            if warnings:
-                text = f"Выделений во всём документе: {count}. Страниц с ошибкой поиска: {warnings}."
-            else:
-                text = f"Выделений во всём документе: {count}. Проверьте все страницы перед экспортом."
-            self.status.configure(text=text)
-        else:
-            self.status.configure(text="Перетащите файл в окно или откройте его кнопкой.")
 
     def _page_selected(self, _):
         selected = self.pages.selection()
@@ -312,7 +243,7 @@ class App(TkinterDnD.Tk):
         self._request_preview()
 
     def _request_preview(self):
-        if self.rendering or self.preview_image is not None:
+        if self.document is None or self.rendering or self.preview_image is not None:
             return
         self.rendering = True
         index = self.page
@@ -321,13 +252,20 @@ class App(TkinterDnD.Tk):
         def done(image):
             self.rendering = False
             if document != self.document or index != self.page:
+                if image is not None:
+                    image.close()
                 self._request_preview()
                 return
             self.preview_image = image
             self.preview_page = index
             self._draw()
             if image is None:
+                self.current.bad_preview.add(index)
+                self.current.ready = self.current.saved = False
                 self.canvas.itemconfigure("placeholder", text="Предпросмотр этой страницы недоступен.")
+                self._update_page(index)
+                self._update_row(self.active)
+                self._status()
             self._controls()
 
         self._task(lambda: document.preview(index), done, lambda _: done(None))
@@ -335,6 +273,9 @@ class App(TkinterDnD.Tk):
     def _show_findings(self):
         self.findings.delete(*self.findings.get_children())
         if self.document is None:
+            self.findings_info.configure(text=(self.current.reason or "Чтение документа…") if self.current
+                                         else "Добавьте документ для поиска.")
+            self._controls()
             return
         warning = self.scan_warnings[self.page]
         marks = self.marks[self.page]
@@ -342,8 +283,8 @@ class App(TkinterDnD.Tk):
             info = "Ожидает автоматического поиска."
         elif warning:
             info = warning
-        elif not marks:
-            info = "Выделений нет. На странице могут остаться персональные данные."
+        elif self.current.auto_counts[self.page] == 0:
+            info = "Автоматически ничего не найдено. Проверь документ вручную."
         else:
             info = "Проверьте выделения и добавьте пропущенные участки."
         self.findings_info.configure(text=info)
@@ -384,15 +325,21 @@ class App(TkinterDnD.Tk):
         self.page_bounds = self.photo = None
         width = self.canvas.winfo_width()
         height = self.canvas.winfo_height()
-        if self.document:
-            self.page_label.configure(text=f"Страница {self.page + 1} из {self.document.pages}")
+        self.page_label.configure(text=f"Страница {self.page + 1} из {self.document.pages}"
+                                  if self.document else "Предпросмотр")
         if self.preview_image is None:
             self.canvas.configure(scrollregion=(0, 0, width, height))
-            title = "Загрузка страницы…" if self.document else "Перетащите документ сюда"
+            if self.current:
+                title = "Документ пропущен" if self.current.reason else "Загрузка страницы…"
+            else:
+                title = "Перетащи файлы или ZIP"
+                if width > 100 and height > 100:
+                    self.canvas.create_rectangle(24, 24, width-24, height-24, dash=(5, 5),
+                                                 outline="#729590", width=2, fill="#edf6f4")
             self.canvas.create_text(width / 2, height / 2 - 12, text=title, fill=INK,
                                     font=("Segoe UI", 16, "bold"), tags="placeholder")
-            if self.document is None:
-                self.canvas.create_text(width / 2, height / 2 + 22, text="PDF, PNG или JPEG",
+            if self.current is None:
+                self.canvas.create_text(width / 2, height / 2 + 22, text="PDF, DOCX, PNG, JPEG",
                                         fill=MUTED, font=("Segoe UI", 11))
             self.zoom_label.configure(text="")
             return
@@ -501,12 +448,11 @@ class App(TkinterDnD.Tk):
         if box.area:
             self.marks[self.page].append(Mark("Вручную", "Область на странице", box))
             self.selection = len(self.marks[self.page]) - 1
-            self.dirty = True
+            self._edited()
             self._show_findings()
             self.findings.see(str(self.selection))
             self._overlay()
-            if not self.scanning:
-                self._status()
+            self._status()
 
     def _remove_at(self, event):
         if self.page_bounds is not None and not self.exporting:
@@ -520,74 +466,17 @@ class App(TkinterDnD.Tk):
             return
         del self.marks[self.page][self.selection]
         self.selection = None
-        self.dirty = True
+        self._edited()
         self._show_findings()
         self._overlay()
-        if not self.scanning:
-            self._status()
+        self._status()
 
-    def choose_export(self):
-        if self.document is None or self.opening or self.scanning or self.exporting:
+    def _show_mark(self):
+        if self.selection is None or self.page_bounds is None:
             return
-        if not any(self.marks) and not messagebox.askyesno(
-            TITLE, "На страницах нет выделений. Создать копию без замазывания областей?", parent=self,
-        ):
-            return
-        target = filedialog.asksaveasfilename(
-            parent=self, title="Сохранить отдельную копию", defaultextension=".pdf",
-            filetypes=[("Документ PDF", "*.pdf")], confirmoverwrite=False,
-            initialdir=str(self.document.path.parent), initialfile=f"{self.document.path.stem} — копия.pdf",
-        )
-        if target:
-            self.export_path(Path(target))
-
-    def export_path(self, target):
-        self.exporting = True
-        self.drag_start = None
-        self.canvas.delete("drawing")
-        self._controls()
-        document = self.document
-        areas = [[mark.box for mark in page] for page in self.marks]
-        updates = SimpleQueue()
-
-        def poll_progress():
-            if not self.exporting:
-                return
-            while True:
-                try:
-                    page, total = updates.get_nowait()
-                except Empty:
-                    break
-                self.progress.configure(maximum=total, value=page)
-                self.status.configure(text=f"Сохранение копии · страница {page} из {total}")
-            if self.exporting:
-                self.after(80, poll_progress)
-
-        def done(_):
-            self.exporting = self.dirty = False
-            self._controls()
-            self.status.configure(text="Копия PDF сохранена.")
-            messagebox.showinfo(TITLE, f"Копия сохранена.\n\n{target.name}", parent=self)
-
-        def failed(exc):
-            self.exporting = False
-            self._controls()
-            self._status()
-            info = ("Файл с таким именем уже существует. Выберите новое имя." if isinstance(exc, FileExistsError)
-                    else "Не удалось сохранить копию. Проверьте доступ к папке и свободное место.")
-            messagebox.showerror(TITLE, info, parent=self)
-
-        self.progress.configure(value=0)
-        self.status.configure(text="Подготовка копии…")
-        self._task(lambda: document.export(target, areas, lambda i, n: updates.put((i, n))), done, failed)
-        self.after(80, poll_progress)
-
-    def attempt_close(self):
-        if self.opening or self.exporting:
-            return
-        if self.dirty and not messagebox.askyesno(TITLE, "Закрыть документ с несохранёнными выделениями?", parent=self):
-            return
-        if self.document is not None:
-            self.worker.submit(self.document.close)
-        self.worker.shutdown(wait=False)
-        self.destroy()
+        box = self.marks[self.page][self.selection].box
+        left, top, width, height = self.page_bounds
+        region_w = max(self.canvas.winfo_width(), left + width + 20)
+        region_h = max(self.canvas.winfo_height(), top + height + 20)
+        self.canvas.xview_moveto((left + width * (box.left + box.right) / 2 - self.canvas.winfo_width() / 2) / region_w)
+        self.canvas.yview_moveto((top + height * (box.top + box.bottom) / 2 - self.canvas.winfo_height() / 2) / region_h)

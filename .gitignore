@@ -7,3 +7,23 @@ release/
 __pycache__/
 *.pyc
 assets/notices/libiconv-1.18.tar.gz
+
+# Keep documents and credentials out of version control. Only the audited example is committed.
+*.pdf
+*.docx
+*.zip
+*.exe
+*.log
+*.part
+*.tmp
+.env
+.env.*
+*.pem
+*.key
+*token*.json
+credentials*.json
+/.cleaned-*/
+/.redacted-*
+/output/
+/tmp/
+!/tests/samples/hidden.pdf
