@@ -1,0 +1,9 @@
+.venv/
+.wheelhouse/
+assets/tessdata/
+build/
+dist/
+release/
+__pycache__/
+*.pyc
+assets/notices/libiconv-1.18.tar.gz

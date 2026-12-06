@@ -1,0 +1,4 @@
+pypdfium2==5.15.2
+pillow==13.0.0
+tesserocr==2.13.0
+tkinterdnd2==0.7.0
