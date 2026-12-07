@@ -14,9 +14,12 @@ class CompactLayout(unittest.TestCase):
                         super()._style()
 
                 app = ScaledApp()
+                # Allow the target client size on CI desktops with a smaller screen.
+                app.maxsize(1332, 675)
                 app.geometry("1332x675+25+30")
                 try:
                     app.update()
+                    self.assertEqual((app.winfo_width(), app.winfo_height()), (1332, 675))
                     for control in (app.open_button, app.batch_button, app.export_button,
                                     app.format_box, app.review_button, app.remove_button, app.goto_button):
                         self.assertTrue(control.winfo_ismapped(), str(control))
